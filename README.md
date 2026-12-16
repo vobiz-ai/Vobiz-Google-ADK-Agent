@@ -2,7 +2,7 @@
 
 A [Google Agent Development Kit](https://google.github.io/adk-docs/) (ADK) agent that answers questions about your Vobiz account with Gemini and the Vobiz MCP Server.
 
-Ask it "What is my Vobiz account balance?" or "List my phone numbers" in `adk web`, `adk run` or your own Python code.
+Ask it "What is my Vobiz account balance?" or "List my phone numbers" in `adk web`, `adk run` or your own Python code. Or call it on the phone: it answers inbound calls and can place outbound ones ([phone agent](#phone-agent-inbound-and-outbound-calls)).
 
 ## How it works
 
@@ -66,10 +66,10 @@ ADK loads `.env` from the repository root. Variables already set in your shell w
 
 | Variable | Required | Default | What it does |
 |---|---|---|---|
-| `GOOGLE_API_KEY` | Yes | none | Gemini API key. |
+| `GOOGLE_API_KEY` | Yes, for Gemini | none | Gemini API key. |
 | `VOBIZ_AUTH_ID` | Yes | none | Your Vobiz Auth ID (`MA_...`, or `SA_...` for a sub-account). |
 | `VOBIZ_AUTH_TOKEN` | Yes | none | Your Vobiz Auth Token. |
-| `VOBIZ_ADK_MODEL` | No | `gemini-3.5-flash` | Gemini model for the agent. |
+| `VOBIZ_ADK_MODEL` | No | `gemini-3.5-flash` | Model for the chat and phone agents. See [Use another model](#use-another-model). |
 | `VOBIZ_ADK_TOOLS` | No | read-only set | Tools the agent may use: empty for the default set, `all`, or a comma-separated list. |
 | `VOBIZ_MCP_URL` | No | none | Connect to a Vobiz MCP Server over Streamable HTTP instead of starting it with `npx`. |
 | `VOBIZ_MCP_TIMEOUT` | No | `60` | Seconds to wait for the server to start and answer. |
@@ -78,6 +78,24 @@ ADK loads `.env` from the repository root. Variables already set in your shell w
 | `VOBIZ_ENABLE_PROVISIONING` | No | `false` | Let the server change numbers, trunks, applications and sub-accounts. |
 
 Every other `VOBIZ_*` variable is passed to the Vobiz MCP Server as is. The [MCP Server docs](https://www.vobiz.ai/docs/resources/vobiz-mcp) list them all.
+
+## Use another model
+
+Gemini works out of the box. ADK reaches other providers through LiteLLM:
+
+```bash
+uv sync --extra litellm
+```
+
+Then set the model and that provider's key in `.env`:
+
+| Provider | `VOBIZ_ADK_MODEL` | Key variable |
+|---|---|---|
+| Gemini (default) | `gemini-3.5-flash` | `GOOGLE_API_KEY` |
+| OpenAI | `openai/gpt-4.1-mini` | `OPENAI_API_KEY` |
+| Anthropic | `anthropic/<model-name>` | `ANTHROPIC_API_KEY` |
+
+Any `provider/model` name that LiteLLM supports works the same way.
 
 ## Choose the tools
 
@@ -119,6 +137,73 @@ Add guardrails in `.env`. The Vobiz MCP Server enforces them, whatever the model
 
 The agent's instruction tells it to repeat the exact number and wait for your yes before acting. The server also asks the model to confirm each call or account change explicitly.
 
+## Phone agent: inbound and outbound calls
+
+The same ADK agent can talk on real phone calls. `uv run vobiz-phone-agent` starts a small FastAPI webhook server. It turns each thing the caller says into one agent turn, using VobizXML.
+
+```
+caller ──phone──> Vobiz ──POST /voice/answer──> phone agent ──> <Gather inputType="speech"> greeting
+                    │                                │
+                    │  caller speaks; Vobiz posts    │
+                    └──POST /voice/turn (Speech)───> ADK Runner (session = CallUUID)
+                                                     │   └─ Vobiz MCP tools (read-only)
+                    <──<Speak>answer</Speak><Gather>─┘
+                    ...until "goodbye" or the turn limit: <Hangup/>
+              ──POST /voice/hangup──> forget the call
+```
+
+| Route | What it does |
+|---|---|
+| `POST /voice/answer` | The Vobiz answer URL. Speaks the greeting inside `<Gather inputType="speech">`, with a `<Redirect>` back to itself to re-prompt when there is no input. |
+| `POST /voice/turn` | The Gather action. Reads `Speech` and `CallUUID`, runs one agent turn, and speaks the reply inside the next `<Gather>`. Hangs up when the caller says goodbye or after `VOBIZ_PHONE_MAX_TURNS` turns. |
+| `POST /voice/hangup` | The hangup URL. Clears the conversation for that call. |
+
+The phone agent keeps its replies to one or two spoken sentences, with no markdown. Each call has its own memory, an ADK session keyed by `CallUUID`. Memory is in-process: one server instance, lost on restart.
+
+### Run it
+
+1. Start a tunnel to get a public https URL, for example `cloudflared tunnel --url http://localhost:8080`.
+2. Start the agent with that URL:
+
+   ```bash
+   PUBLIC_URL=https://<your-tunnel-host> uv run vobiz-phone-agent
+   ```
+
+3. **Inbound:** in the [Vobiz console](https://console.vobiz.ai), create an application ([guide](https://www.vobiz.ai/docs/platform/voice/applications)). Set **Answer URL** to `POST <PUBLIC_URL>/voice/answer` and **Hangup URL** to `POST <PUBLIC_URL>/voice/hangup`, then attach your Vobiz number. Call that number.
+4. **Outbound:** let the agent call a phone you own. The helper uses the MCP `make_call` tool with `answer_url=<PUBLIC_URL>/voice/answer`. Without `--yes` it only prints what it would do:
+
+   ```bash
+   VOBIZ_ENABLE_CALLS=true VOBIZ_ALLOWED_DESTINATIONS=TO_NUMBER \
+     uv run vobiz-phone-call --from FROM_NUMBER --to TO_NUMBER --yes
+   ```
+
+[`docs/LIVE-CALL-TEST.md`](docs/LIVE-CALL-TEST.md) walks through the whole test, with the log lines to expect.
+
+### Phone settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PUBLIC_URL` | none (required) | Public https URL of this server. Used in the XML and to verify signatures. |
+| `PORT` / `HOST` | `8080` / `127.0.0.1` | Where the server listens. |
+| `VOBIZ_WEBHOOK_SIGNATURE` | `require` | `require` rejects requests without a valid `X-Vobiz-Signature-V3`. Use `off` only for local curl tests. |
+| `VOBIZ_PHONE_TOOLS` | `get_account_balance,list_phone_numbers,list_vobiz_skills,get_vobiz_skill` | Read-only tools the phone agent may use, or `none`. |
+| `VOBIZ_PHONE_ALLOWED_CALLERS` | anyone | E.164 numbers allowed to talk to the agent. Others hear a short message, then the call ends. |
+| `VOBIZ_PHONE_LANGUAGE` / `VOBIZ_PHONE_VOICE` | `en-US` / `WOMAN` | Speech recognition and text-to-speech language, and the voice. |
+| `VOBIZ_PHONE_GREETING` | "Hi, this is the Vobiz assistant..." | First thing the caller hears. |
+| `VOBIZ_PHONE_MAX_TURNS` | `8` | The agent hangs up after this many turns. |
+| `VOBIZ_PHONE_TIMEOUT` | `15` | Gather `executionTimeout`: seconds to wait for speech (5-60). |
+
+### Safety
+
+> [!WARNING]
+> Phone calls are real and billed, including the speech recognition on every turn. Inbound callers are anonymous.
+
+- **The phone agent is always read-only.** Its MCP server runs with `VOBIZ_ENABLE_CALLS`, `VOBIZ_ENABLE_MESSAGING` and `VOBIZ_ENABLE_PROVISIONING` forced to `false`. Whatever a caller says can't place calls, send messages or change your account.
+- **Anyone who calls your number hears the answers.** By default that includes your balance. Set `VOBIZ_PHONE_ALLOWED_CALLERS` to your own numbers, or `VOBIZ_PHONE_TOOLS=none` for an assistant with no account access.
+- **Webhooks are verified.** Each request must carry a valid `X-Vobiz-Signature-V3`: an HMAC-SHA256 of `PUBLIC_URL` + path and the nonce, keyed with your Auth Token ([how it works](https://www.vobiz.ai/docs/concepts/validating-callbacks)). Nonce replay is not tracked. Add that if you deploy this beyond a demo.
+- **Outbound calls are opt-in.** `vobiz-phone-call` refuses to dial unless `VOBIZ_ENABLE_CALLS=true` and the number is in `VOBIZ_ALLOWED_DESTINATIONS`. It adds your `PUBLIC_URL` host to `VOBIZ_ALLOWED_URL_HOSTS` for that call only. The server's other guardrails, such as the hourly call cap, still apply.
+- **Keep turns fast.** Vobiz waits for `/voice/turn` while the model runs. A fast model and a short tool list keep the silence short.
+
 ## Run the Vobiz MCP Server over HTTP
 
 For deployments where starting `npx` next to the agent is not convenient, such as Cloud Run, run the Vobiz MCP Server as its own service and point the agent at its URL.
@@ -155,7 +240,7 @@ uv run pytest            # offline: no credentials, network or model key needed
 uv run pytest -m smoke   # live, read-only: needs VOBIZ_AUTH_ID and VOBIZ_AUTH_TOKEN
 ```
 
-The smoke test starts the real Vobiz MCP Server, runs one ADK turn that calls `get_account_balance`, and checks the result. A scripted model stands in for Gemini, so it needs no Gemini key. With `VOBIZ_MCP_URL` set, it tests the HTTP connection instead.
+The offline tests post fake Vobiz webhooks to the phone routes and check the XML, the signature check and the per-call memory. The smoke tests start the real Vobiz MCP Server, run one ADK turn that calls `get_account_balance` (once directly and once through `/voice/turn`), and check the result. A scripted model stands in for Gemini, so it needs no Gemini key. With `VOBIZ_MCP_URL` set, it tests the HTTP connection instead.
 
 ## Troubleshooting
 
@@ -165,7 +250,7 @@ The smoke test starts the real Vobiz MCP Server, runs one ADK turn that calls `g
 | `Failed to create MCP session` or a timeout on the first run | `npx` is still downloading the package. Raise `VOBIZ_MCP_TIMEOUT`, or download it first with `npm cache add @vobiz/mcp@1.4.3`. |
 | A tool returns `missing_credentials` | Check `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` in `.env`. Copy them again from the [Vobiz console](https://console.vobiz.ai). |
 | `401` or `unauthorized` from a Vobiz tool | The Auth ID and Auth Token don't match. Check you copied the token for the same account. |
-| `403 PERMISSION_DENIED` or `API key not valid` from Gemini | Check `GOOGLE_API_KEY`, and that the Gemini API is enabled for the key's project. |
+| `403 PERMISSION_DENIED` or `API key not valid` from Gemini | Check `GOOGLE_API_KEY`, and that the Gemini API is enabled for the key's project. Or [use another model](#use-another-model). |
 | `404` for the model | Your key can't use that model. Set `VOBIZ_ADK_MODEL` to one it can, for example `gemini-2.5-flash`. |
 | The agent says a tool is disabled or refused | That's the safe default. See [Let the agent place calls](#let-the-agent-place-calls). |
 | The agent doesn't know a tool exists | Add it to `VOBIZ_ADK_TOOLS`. |
@@ -174,6 +259,8 @@ The smoke test starts the real Vobiz MCP Server, runs one ADK turn that calls `g
 
 - [Vobiz MCP Server](https://www.vobiz.ai/docs/resources/vobiz-mcp) and its [source](https://github.com/vobiz-ai/Vobiz-MCP-Server)
 - [Vobiz Agent Skills](https://www.vobiz.ai/docs/resources/skills)
+- [Validating Vobiz webhooks](https://www.vobiz.ai/docs/concepts/validating-callbacks)
+- [Gather XML element](https://www.vobiz.ai/docs/xml/gather)
 - [Vobiz API authentication](https://www.vobiz.ai/docs/api-reference/authentication)
 - [Vobiz console](https://console.vobiz.ai)
 - [Google ADK docs](https://google.github.io/adk-docs/)

@@ -53,22 +53,30 @@ _PASSTHROUGH_PREFIX = "VOBIZ_"
 _SYSTEM_VARS = ("PATH", "HOME", "USERPROFILE", "APPDATA", "SYSTEMROOT", "TEMP", "TMP")
 
 # Variables this example reads itself (not forwarded to the server).
-_ADK_ONLY_VARS = {"VOBIZ_ADK_MODEL", "VOBIZ_ADK_TOOLS", "VOBIZ_MCP_URL", "VOBIZ_MCP_TIMEOUT"}
+_LOCAL_VARS = {"VOBIZ_MCP_URL", "VOBIZ_MCP_TIMEOUT"}
+_LOCAL_PREFIXES = ("VOBIZ_ADK_", "VOBIZ_PHONE_")
 
 
-def tool_filter(env: Mapping[str, str] | None = None) -> list[str] | None:
-    """Return the tool names the agent may use.
+def tool_filter(
+    env: Mapping[str, str] | None = None,
+    var: str = "VOBIZ_ADK_TOOLS",
+    default: tuple[str, ...] = DEFAULT_TOOLS,
+) -> list[str] | None:
+    """Return the tool names the agent may use, from the variable `var`.
 
-    VOBIZ_ADK_TOOLS unset or empty -> DEFAULT_TOOLS (read-only).
-    VOBIZ_ADK_TOOLS=all             -> None (every tool the server offers).
-    VOBIZ_ADK_TOOLS=a,b,c           -> exactly those tools.
+    unset or empty -> `default` (read-only).
+    all            -> None (every tool the server offers).
+    none           -> [] (no Vobiz tools).
+    a,b,c          -> exactly those tools.
     """
     env = os.environ if env is None else env
-    raw = env.get("VOBIZ_ADK_TOOLS", "").strip()
+    raw = env.get(var, "").strip()
     if not raw:
-        return list(DEFAULT_TOOLS)
+        return list(default)
     if raw.lower() == "all":
         return None
+    if raw.lower() == "none":
+        return []
     names = [name.strip() for name in raw.split(",") if name.strip()]
     return list(dict.fromkeys(names))
 
@@ -83,7 +91,9 @@ def server_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = os.environ if env is None else env
     out = {k: env[k] for k in _SYSTEM_VARS if k in env}
     for key, value in env.items():
-        if key.startswith(_PASSTHROUGH_PREFIX) and key not in _ADK_ONLY_VARS:
+        if key.startswith(_PASSTHROUGH_PREFIX) and not (
+            key in _LOCAL_VARS or key.startswith(_LOCAL_PREFIXES)
+        ):
             out[key] = value
     return out
 
@@ -113,5 +123,14 @@ def connection_params(
     )
 
 
-def vobiz_toolset(env: Mapping[str, str] | None = None) -> McpToolset:
-    return McpToolset(connection_params=connection_params(env), tool_filter=tool_filter(env))
+def vobiz_toolset(
+    env: Mapping[str, str] | None = None, tools: list[str] | None | object = ...
+) -> McpToolset:
+    """MCP toolset for the Vobiz MCP Server. `tools` overrides the VOBIZ_ADK_TOOLS filter."""
+    selected = tool_filter(env) if tools is ... else tools
+    return McpToolset(
+        connection_params=connection_params(env),
+        tool_filter=selected,
+        # Avoid re-listing 106 tools on every model call (matters for phone latency).
+        tool_list_cache_ttl_seconds=300,
+    )

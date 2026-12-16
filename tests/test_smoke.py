@@ -71,3 +71,40 @@ async def test_balance_via_adk_runner():
     data = json.loads(text)
     assert data["ok"] is True
     assert "balance" in data["balances"][0]
+
+
+class BalanceLlm(BaseLlm):
+    """Phone stand-in: calls get_account_balance, then speaks the amount."""
+
+    model: str = "scripted"
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        last = llm_request.contents[-1].parts[0]
+        if last.function_response:
+            data = json.loads(last.function_response.response["content"][0]["text"])
+            wallet = data["balances"][0]
+            text = f"Your balance is {wallet['balance']} {wallet['currency']}."
+            part = types.Part.from_text(text=text)
+        else:
+            part = types.Part.from_function_call(name="get_account_balance", args={})
+        yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+
+@pytest.mark.skipif(
+    bool(config.missing_credentials()), reason="VOBIZ_AUTH_ID / VOBIZ_AUTH_TOKEN not set"
+)
+def test_phone_turn_with_real_tools():
+    import xml.etree.ElementTree as ET
+
+    from fastapi.testclient import TestClient
+
+    from vobiz_agent import phone
+
+    s = phone.PhoneSettings(public_url="https://agent.example.com", signature="off")
+    with TestClient(phone.create_app(s, model=BalanceLlm())) as client:
+        data = {"CallUUID": "smoke-1", "From": "+10000000000", "Speech": "what is my balance"}
+        root = ET.fromstring(client.post("/voice/turn", data=data).content)
+    text = root.find("Gather/Speak").text
+    assert text.startswith("Your balance is ") and text.endswith("."), text
